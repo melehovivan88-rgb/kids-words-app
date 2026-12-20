@@ -325,7 +325,23 @@ let a = audioCache[url];
 if (!a){ a = new Audio(); a.preload = 'auto'; a.src = url; audioCache[url] = a; }
 return a;
 }
-function preloadWord(w){ if (w && w.au) try{ getAudio(w.au); }catch(e){} }
+// Cached links alone cannot tell us which pronunciation was recorded.
+const checkedAudio = new Map();
+function verifiedAudio(w){
+  if (!w || !w.au || !w.ipa || !/^[a-z][a-z'-]+$/i.test(w.en)) return Promise.resolve('');
+  const key = JSON.stringify([w.en,w.ipa]);
+  if (!checkedAudio.has(key)){
+    const task = directPhonetics(w.en,w.ipa).then(ph=>{
+      if (!ph.au) checkedAudio.delete(key);
+      return ph.au;
+    });
+    checkedAudio.set(key,task);
+  }
+  return checkedAudio.get(key);
+}
+function preloadWord(w){
+  verifiedAudio(w).then(url=>{ if(url) getAudio(url); }).catch(()=>{});
+}
 function stopSound(){
 sayTok++;
 if (player){ try{ player.pause(); player.currentTime = 0; }catch(e){} player = null; }
@@ -335,32 +351,46 @@ function tts(text, slow, tok){
 try{ const s=window.speechSynthesis; if(!s) return toast('Этот браузер не умеет озвучивать слова');
 s.cancel();
 const u=new SpeechSynthesisUtterance(text); u.lang='en-GB'; const v=pickVoice(); if(v) u.voice=v; u.rate = slow ? .5 : .82;
-setTimeout(() => { if (tok === sayTok) s.speak(u); }, 60);
+u.onerror = e => { if(tok===sayTok && !['canceled','interrupted'].includes(e.error)) toast('Не удалось озвучить слово. Проверьте английский голос устройства'); };
+setTimeout(() => { if (tok === sayTok) try{ s.speak(u); }catch{ u.onerror({}); } }, 60);
 }catch(e){ toast('Не получилось включить звук'); }
 }
-function speak(text, slow){
-stopSound();
-const tok = sayTok;
-const w = findWord(text);
-if (w && w.au){
-try{
-const a = getAudio(w.au);
-player = a;
-let started = false, fell = false;
-const fallback = () => { if (tok !== sayTok || started || fell) return; fell = true; try{ a.pause(); }catch(e){} tts(text, slow, tok); };
-const guard = setTimeout(() => { if (tok === sayTok && !started) fallback(); }, 2500);
-a.addEventListener('playing', () => { if (tok === sayTok){ started = true; clearTimeout(guard); } }, { once:true });
-a.addEventListener('error', () => { clearTimeout(guard); fallback(); }, { once:true });
-a.currentTime = 0;
-a.playbackRate = slow ? .7 : 1;
-try{ a.preservesPitch = true; }catch(e){}
-const p = a.play(); if (p && p.catch) p.catch(() => { clearTimeout(guard); fallback(); });
-return;
-}catch(e){}
+async function speak(text, slow, id){
+  stopSound();
+  const tok = sayTok;
+  const en = text.trim();
+  if (/^i$/i.test(en)) return tts('eye',slow,tok);
+  const w = id && wordById(id);
+  const synth = () => {
+    if (tok !== sayTok) return;
+    const ipa = cleanIPA(w && w.ipa);
+    const spoken = /^read$/i.test(en) ? (['red','rɛd'].includes(ipa) ? 'red' : ipa==='riːd' ? 'reed' : en) : en;
+    tts(spoken,slow,tok);
+  };
+  if (!w || w.en !== text || !w.au || !w.ipa) return synth();
+  let active = true;
+  let a, guard;
+  const fallback = () => {
+    if (!active || tok !== sayTok) return;
+    active = false;
+    clearTimeout(guard);
+    if (a) { a.onerror = a.onplaying = null; try{ a.pause(); }catch{} }
+    synth();
+  };
+  guard = setTimeout(fallback, 1400);
+  try{
+    const url = await verifiedAudio(w);
+    if (!active || tok !== sayTok) return;
+    if (!url) return fallback();
+    player = a = getAudio(url);
+    a.onerror = fallback;
+    a.onplaying = () => { clearTimeout(guard); };
+    a.currentTime = 0;
+    a.playbackRate = slow ? .7 : 1;
+    a.preservesPitch = true;
+    await a.play();
+  }catch{ fallback(); }
 }
-tts(text, slow, tok);
-}
-function findWord(text){ for (const c of Object.values(data.cats)) for (const w of (c.words||[])) if (w.en === text && w.au) return w; for (const c of Object.values(data.cats)) for (const w of (c.words||[])) if (w.en === text) return w; return null; }
 try{ speechSynthesis.getVoices(); }catch(e){}
 
 /* ---------- storage: phone first, then Yandex Cloud function ---------- */
@@ -577,7 +607,7 @@ const enShown = w.pend && !w.en ? w.ru : w.en;
 const ruShown = w.pend ? (w.en ? 'ищу перевод…' : 'ищу английское слово…') : (w.ru || 'нет перевода, нажмите карандаш');
 const wait = w.pend || !w.ru;
 h += `<div class="word ${S.fresh.includes(w.id)?'fresh':''}">
-<button class="icon-btn" data-act="say" data-t="${esc(w.en)}" aria-label="Послушать ${esc(w.en)}" ${w.en?'':'disabled'}>${I.speak}</button>
+<button class="icon-btn" data-act="say" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать ${esc(w.en)}" ${w.en?'':'disabled'}>${I.speak}</button>
 <div class="w"><div>${pic(w)}<span class="en">${esc(enShown)}</span><span class="ipa">${esc(w.ipa||'')}</span>${ruSay(w)}</div><div class="ru ${wait?'wait':''}">${esc(ruShown)}</div></div>
 <div class="row" style="gap:6px;flex-wrap:nowrap">${starRow(stars(p,w.id))}<button class="icon-btn sm quiet" data-act="editword" data-id="${w.id}" aria-label="Изменить">${I.edit}</button></div></div>`;
 }
@@ -621,7 +651,7 @@ return `<div class="row" style="justify-content:space-between"><button class="ba
 <div class="flash"><span class="count num">${S.learnIdx+1} / ${words.length}</span>
 ${pic(w,'pic')}
 <div class="big">${esc(w.en)}</div><div class="ipa">${esc(w.ipa||'')}</div>${ruSay(w)}
-<div class="saybar"><button class="say" data-act="say" data-t="${esc(w.en)}" aria-label="Послушать">${I.speak}</button><button class="say slow" data-act="sayslow" data-t="${esc(w.en)}" aria-label="Послушать медленно">🐢</button></div>
+<div class="saybar"><button class="say" data-act="say" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать">${I.speak}</button><button class="say slow" data-act="sayslow" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать медленно">🐢</button></div>
 <div class="tr">${S.learnShow ? esc(w.ru) : `<button class="reveal" data-act="reveal">Показать перевод</button>`}</div></div>
 <div class="learnnav"><button class="btn ghost" data-act="lprev">← Назад</button><button class="btn" data-act="lnext">Дальше →</button></div>
 <div class="row" style="justify-content:center"><button class="btn plain" data-act="lshuffle">Перемешать карточки</button></div>`;
@@ -765,7 +795,7 @@ let h = `<div class="qtop"><button class="icon-btn quiet" data-act="quit" aria-l
 <span class="coins num ${q.state==='ok'?'plus':''}">${I.coin}<span>${q.points}</span></span></div>`;
 if (it.stage) h += `<div class="row" style="justify-content:center"><span class="stage">Шаг ${it.sn} из ${it.st}: ${esc(it.stage)}${it.retry?' · ещё разок':''}</span></div>`;
 else if (it.retry) h += `<div class="row" style="justify-content:center"><span class="stage">Ещё разок 💪</span></div>`;
-const sayBtns = `<div class="saybar"><button class="say" data-act="say" data-t="${esc(w.en)}" aria-label="Послушать">${I.speak}</button><button class="say slow" data-act="sayslow" data-t="${esc(w.en)}" aria-label="Послушать медленно">🐢</button></div>`;
+const sayBtns = `<div class="saybar"><button class="say" data-act="say" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать">${I.speak}</button><button class="say slow" data-act="sayslow" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать медленно">🐢</button></div>`;
 if (it.k === 'intro'){
 h += `<div class="qcard">${pic(w,'pic')}<div class="big">${esc(w.en)}</div><div class="ipa">${esc(w.ipa||'')}</div>${ruSay(w)}
 <div class="tr" style="font-size:1.3rem;font-weight:800;color:var(--good)">${esc(w.ru)}</div>${sayBtns}
@@ -773,20 +803,20 @@ h += `<div class="qcard">${pic(w,'pic')}<div class="big">${esc(w.en)}</div><div 
 <button class="btn wide" data-act="introok" data-autofocus>Запомнил! Дальше →</button>`;
 } else if (it.k === 'pick_ru'){
 h += `<div class="qcard"><span class="ask">Как это по-русски?</span><div class="big">${esc(w.en)}</div><div class="ipa">${esc(w.ipa||'')}</div>${ruSay(w)}
-<button class="icon-btn" data-act="say" data-t="${esc(w.en)}" aria-label="Послушать">${I.speak}</button></div>`;
+<button class="icon-btn" data-act="say" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать">${I.speak}</button></div>`;
 h += optsHTML(q, it, id => { const x = byId(id); return (x.em ? x.em + ' ' : '') + x.ru; });
 } else if (it.k === 'pick_en'){
 h += `<div class="qcard"><span class="ask">Как это по-английски?</span>${pic(w,'pic')}<div class="big">${esc(w.ru)}</div></div>`;
 h += optsHTML(q, it, id=>byId(id).en);
 } else if (it.k === 'listen'){
-h += `<div class="qcard"><span class="ask">Какое слово прозвучало?</span><div class="saybar"><button class="say huge" data-act="say" data-t="${esc(w.en)}" aria-label="Послушать ещё раз">${I.speak}</button><button class="say slow" data-act="sayslow" data-t="${esc(w.en)}" aria-label="Послушать медленно">🐢</button></div><span class="muted">Нажми, чтобы послушать ещё раз</span></div>`;
+h += `<div class="qcard"><span class="ask">Какое слово прозвучало?</span><div class="saybar"><button class="say huge" data-act="say" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать ещё раз">${I.speak}</button><button class="say slow" data-act="sayslow" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать медленно">🐢</button></div><span class="muted">Нажми, чтобы послушать ещё раз</span></div>`;
 h += optsHTML(q, it, id=>byId(id).en);
 } else if (it.k === 'build'){
 const target = w.en.toLowerCase();
 let n = 0;
 const slots = target.split('').map(ch => { if (ch === ' ') return `<span class="slot gap"></span>`; const ti = q.built[n++]; return `<span class="slot ${ti!==undefined?'on':''}">${ti!==undefined?esc(it.tiles[ti]):''}</span>`; }).join('');
 h += `<div class="qcard"><span class="ask">Собери слово из букв</span>${pic(w,'pic')}<div class="big" style="font-size:1.5rem">${esc(w.ru)}</div>
-<button class="icon-btn" data-act="say" data-t="${esc(w.en)}" aria-label="Послушать">${I.speak}</button>
+<button class="icon-btn" data-act="say" data-t="${esc(w.en)}" data-wid="${esc(w.id)}" aria-label="Послушать">${I.speak}</button>
 <div class="slots ${q.state||''}">${slots}</div></div>`;
 if (!q.state){
 h += `<div class="tilesrow">${it.tiles.map((ch, i) => `<button class="ltile ${q.built.includes(i)?'used':''}" data-act="tile" data-i="${i}" ${q.built.includes(i)?'disabled':''}>${esc(ch)}</button>`).join('')}</div>
@@ -795,7 +825,7 @@ h += `<div class="tilesrow">${it.tiles.map((ch, i) => `<button class="ltile ${q.
 } else {
 const hint = w.en.split('').map((ch,i)=> ch===' ' ? ' ' : (i===0 && q.hint) ? ch : '_').join(' ');
 h += `<div class="qcard"><span class="ask">Напиши по-английски</span>${pic(w,'pic')}<div class="big">${esc(w.ru)}</div><div class="hint">${esc(hint)}</div>
-<div class="row" style="justify-content:center"><button class="btn ghost" data-act="say" data-t="${esc(w.en)}">${I.speak.replace('<svg','<svg width="20" height="20"')}Послушать</button>
+<div class="row" style="justify-content:center"><button class="btn ghost" data-act="say" data-t="${esc(w.en)}" data-wid="${esc(w.id)}">${I.speak.replace('<svg','<svg width="20" height="20"')}Послушать</button>
 ${q.state||q.hint?'':'<button class="btn plain" data-act="hint">Подсказка: первая буква</button>'}</div></div>
 <form class="spell" data-form="spell"><input class="field ${q.state||''}" id="spell" name="spell" value="${esc(q.typed)}" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="слово" ${q.state?'readonly':'data-autofocus'}>
 ${q.state?'':'<button class="btn" type="submit">Проверить</button>'}</form>`;
@@ -842,13 +872,13 @@ q.items.push(makeItem(w, it.k, pool, { stage:it.stage, sn:it.sn, st:it.st, retry
 }
 render();
 const w = quizWord(q, it.wid);
-if (ok && it.k !== 'listen' && w.en) speak(w.en);
+if (ok && it.k !== 'listen' && w.en) speak(w.en,false,w.id);
 if (ok && it.k !== 'spell' && it.k !== 'build') setTimeout(()=>{ if (S.quiz===q && q.state==='ok') nextQ(); }, 1200);
 }
 function autoSay(q){
 const it = q.items[q.i]; if (!it) return;
 const w = quizWord(q, it.wid);
-if ((it.k === 'listen' || it.k === 'intro') && w.en) speak(w.en);
+if ((it.k === 'listen' || it.k === 'intro') && w.en) speak(w.en,false,w.id);
 const nx = q.items[q.i+1]; if (nx) preloadWord(quizWord(q, nx.wid));
 }
 function nextQ(){
@@ -916,23 +946,24 @@ if (t && !/MYMEMORY WARNING/i.test(t)) return String(t).trim();
 }catch(e){}
 return '';
 }
-async function directPhonetics(en){
-try{
-const r = await fetchT('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(en), {}, 3000);
-if (!r.ok) return { ipa:'', au:'' };
-const entries = await r.json();
-let ipaUk='', ipaAny='', auUk='', auAny='';
-entries.forEach(e => {
-if (!ipaAny && e.phonetic) ipaAny = e.phonetic;
-(e.phonetics||[]).forEach(p => {
-const uk = /-uk\.mp3$/.test(p.audio||'');
-if (p.text){ if (uk && !ipaUk) ipaUk = p.text; if (!ipaAny) ipaAny = p.text; }
-if (p.audio){ if (uk && !auUk) auUk = p.audio; if (!auAny) auAny = p.audio; }
-});
-});
-const ipa = (ipaUk||ipaAny).replace(/^[\/\[]\s*|\s*[\/\]]$/g,'');
-return { ipa: ipa ? '['+ipa+']' : '', au: auUk||auAny };
-}catch(e){ return { ipa:'', au:'' }; }
+function cleanIPA(s){
+  return String(s||'').trim().replace(/^[\[/]|[\]/]$/g,'').trim().normalize('NFC');
+}
+async function directPhonetics(en, expected=''){
+  const empty = {ipa:'',au:''};
+  try{
+    const r = await fetchT('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(en), {}, 3000);
+    if (!r.ok) return empty;
+    const rows = (await r.json()).filter(e=>e.word && e.word.toLowerCase()===en.toLowerCase());
+    const sounds = rows.flatMap(e=>e.phonetics||[]).filter(p=>cleanIPA(p.text));
+    const ipa = cleanIPA(expected || rows[0]?.phonetic || sounds[0]?.text);
+    if (!ipa) return empty;
+    // Require text and audio on the same phonetic entry.
+    const matches = sounds.filter(p=>cleanIPA(p.text)===ipa &&
+      /^https:\/\/api\.dictionaryapi\.dev\/media\/pronunciations\/en\/[^/?#]+\.mp3$/i.test(p.audio));
+    const hit = matches.find(p=>/-uk\.mp3$/i.test(p.audio)) || matches[0];
+    return {ipa:'['+ipa+']',au:hit?.audio||''};
+  }catch{ return empty; }
 }
 async function directOne(src){
 let en = src, ru = '';
@@ -1020,8 +1051,8 @@ const b = e.target.closest('[data-act]'); if (!b || b.disabled) return;
 const a = b.dataset.act;
 if (a !== 'delword' && a !== 'delcat' && a !== 'resetprog') S.confirm = null;
 switch (a){
-case 'say': if (b.dataset.t) speak(b.dataset.t); return;
-case 'sayslow': if (b.dataset.t) speak(b.dataset.t, true); return;
+case 'say': if (b.dataset.t) speak(b.dataset.t,false,b.dataset.wid); return;
+case 'sayslow': if (b.dataset.t) speak(b.dataset.t,true,b.dataset.wid); return;
 case 'home': S.view='home'; S.catId=null; render(); window.scrollTo(0,0); return;
 case 'open': S.catId=b.dataset.id; S.view='cat'; S.tab='words'; S.browse=false; S.draft=''; S.addNote=null; S.fresh=[]; S.editId=null; S.learnIdx=0; S.learnShow=false; S.learnOrder=null; S.manual=false; render(); window.scrollTo(0,0); return;
 case 'newcat': S.newCat=true; S.newColor=Object.keys(data.cats).length%COLORS.length; render(); return;
@@ -1042,7 +1073,7 @@ case 'resetprog': if (S.confirm!=='reset'){ S.confirm='reset'; render(); return;
 save('progress', S.catId, { points:0, words:{}, days:{}, sessions:[] }); S.confirm=null; toast('Прогресс сброшен'); render(); return;
 case 'reveal': S.learnShow=true; render(); return;
 case 'lnext': case 'lprev': { const n=usable(cat(S.catId)).length; if (!n) return; S.learnIdx=(S.learnIdx+(a==='lnext'?1:-1)+n)%n; S.learnShow=false; render();
-const w=cat(S.catId).words.find(x=>x.id===S.learnOrder[S.learnIdx]); if (w && w.en) speak(w.en); return; }
+const w=cat(S.catId).words.find(x=>x.id===S.learnOrder[S.learnIdx]); if (w && w.en) speak(w.en,false,w.id); return; }
 case 'lshuffle': S.learnOrder=shuffle(S.learnOrder||[]); S.learnIdx=0; S.learnShow=false; render(); return;
 case 'start': case 'again': case 'lesson': case 'review': {
 let q;
