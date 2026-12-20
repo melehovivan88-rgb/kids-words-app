@@ -314,7 +314,71 @@ return '';
 }
 const pic = (w, cls='em') => w && w.em ? `<span class="${cls}" aria-hidden="true">${esc(w.em)}</span>` : '';
 /* ---------- speech: recorded audio from the dictionary, phone voice as fallback ---------- */
-function pickVoice(){ try{ const vs=speechSynthesis.getVoices(); return vs.find(v=>/en[-_]GB/i.test(v.lang)) || vs.find(v=>/^en/i.test(v.lang)) || null; }catch(e){ return null; } }
+const basics = new Map(`I|я|aɪ|I am happy.|Я рад.
+you|ты, вы|juː|You are kind.|Ты добрый.
+he|он|hiː|He can swim.|Он умеет плавать.
+she|она|ʃiː|She likes cats.|Она любит кошек.
+it|оно, это|ɪt|It is a ball.|Это мяч.
+we|мы|wiː|We play together.|Мы играем вместе.
+they|они|ðeɪ|They are here.|Они здесь.
+my|мой|maɪ|My dog is big.|Моя собака большая.
+me|меня, мне|miː|Help me.|Помоги мне.
+a|неопределённый артикль|ə|I see a cat.|Я вижу кошку.
+an|неопределённый артикль|æn|It is an apple.|Это яблоко.
+the|определённый артикль|ðə|The sky is blue.|Небо голубое.
+in|в|ɪn|It is in the box.|Это в коробке.
+on|на|ɒn|It is on the bed.|Это на кровати.
+at|у, в|æt|I am at home.|Я дома.
+watch|часы|wɒtʃ|My watch is red.|Мои часы красные.
+watch|смотреть|wɒtʃ|I watch cartoons.|Я смотрю мультфильмы.
+can|мочь|kæn|I can jump.|Я умею прыгать.
+can|консервная банка|kæn|Open the can.|Открой банку.`.split('\n').reduce((rows,line)=>{
+  const [en,ru,ipa,ex,tr]=line.split('|'), key=en.toLowerCase();
+  if (!rows.has(key)) rows.set(key,[]);
+  rows.get(key).push({en,ru,ipa:'['+ipa+']',ex,tr,au:''});
+  return rows;
+},new Map()));
+function senses(en){ return basics.get(String(en).trim().toLowerCase()) || []; }
+function localEntry(src){
+  const key=src.trim().toLowerCase();
+  const entry=senses(key)[0] || (key==='я' && senses('I')[0]);
+  return entry ? {...entry,src} : null;
+}
+function example(w){
+  const list=senses(w.en);
+  const x=list.find(x=>x.ru===w.ru) || (list.length===1 && list[0]);
+  return x ? `<details><summary>Пример</summary><button type="button" class="btn plain" data-act="say" data-t="${esc(x.ex)}">▶ ${esc(x.ex)}</button> ${esc(x.tr)}</details>` : '';
+}
+function repairBasics(){
+  for(const c of cats()){
+    for(const w of c.words||[]){
+      const x=senses(w.en)[0];
+      if(!x || w.pend || w.edited) continue;
+      w.au='';
+      if(!w.ipa || x.en==='I') w.ipa=x.ipa;
+      if(!w.ru || (x.en==='I' && /^(i|и|ай|1|я)$/i.test(w.ru.trim()))) w.ru=x.ru;
+      if(x.en==='I') w.en='I';
+    }
+  }
+}
+let voiceMode='auto';
+try{ voiceMode=localStorage.getItem('wordVoice')||'auto'; }catch{}
+function voiceLang(){ return voiceMode==='us'?'en-US':'en-GB'; }
+async function suggest(btn){
+  const form=btn.form, en=form.elements.en.value.trim();
+  if(!en) return toast('Введите английское слово');
+  btn.disabled=true;
+  try{
+    const x=(await lookup([en]))[0];
+    if(!form.isConnected || form.elements.en.value.trim()!==en) return;
+    if(!x || !x.ru) return toast('Перевод недоступен. Попробуйте позже');
+    form.elements.ru.value=x.ru;
+    form.elements.ipa.value=x.ipa||'';
+    form.dataset.refresh='1';
+    toast('Проверьте перевод и нажмите «Сохранить». Озвучка — голос устройства');
+  }finally{ btn.disabled=false; }
+}
+function pickVoice(){ try{ const vs=speechSynthesis.getVoices(); return vs.find(v=>v.lang.replace('_','-').toLowerCase()===voiceLang().toLowerCase()) || vs.find(v=>/^en/i.test(v.lang)) || null; }catch(e){ return null; } }
 /* Каждое воспроизведение получает свой номер (sayTok). Все сигналы от прошлого звука
    (ошибка, обрыв, таймер) сверяют номер и молча игнорируются — поэтому старое слово
    больше никогда не прозвучит вместо нового. */
@@ -334,7 +398,7 @@ try{ window.speechSynthesis && speechSynthesis.cancel(); }catch(e){}
 function tts(text, slow, tok){
 try{ const s=window.speechSynthesis; if(!s) return toast('Этот браузер не умеет озвучивать слова');
 s.cancel();
-const u=new SpeechSynthesisUtterance(text); u.lang='en-GB'; const v=pickVoice(); if(v) u.voice=v; u.rate = slow ? .5 : .82;
+const u=new SpeechSynthesisUtterance(/^i$/i.test(text.trim())?'eye':text); u.lang=voiceLang(); const v=pickVoice(); if(v) u.voice=v; u.rate = slow ? .5 : .82;
 setTimeout(() => { if (tok === sayTok) s.speak(u); }, 60);
 }catch(e){ toast('Не получилось включить звук'); }
 }
@@ -342,7 +406,7 @@ function speak(text, slow){
 stopSound();
 const tok = sayTok;
 const w = findWord(text);
-if (w && w.au){
+if (voiceMode==='auto' && !senses(text).length && w && w.au){
 try{
 const a = getAudio(w.au);
 player = a;
@@ -438,6 +502,7 @@ if (!data[col]) continue;
 if (queue[k] === null) delete data[col][id]; else data[col][id] = queue[k]; }
 saveLocal();
 }
+repairBasics(); saveLocal();
 if (!Object.keys(data.cats).length) seedExample();
 syncErr = false; lastErr = '';
 }catch(e){
@@ -546,7 +611,7 @@ return h;
 }
 function tabWords(c, p){
 const words = c.words || [];
-let h = `<form class="panel" data-form="add"><div><h2>Добавить слова</h2><p class="muted" style="font-size:.92rem">По одному слову или фразе в строке, можно по-английски или по-русски. Слова появятся сразу, перевод и транскрипция подставятся за пару секунд.</p></div>
+let h = `<label class="row">Озвучка <select class="field grow" id="voiceMode">${[['auto','Словарная запись, если доступна'],['gb','Голос устройства · Британия'],['us','Голос устройства · США']].map(([v,t])=>`<option value="${v}" ${voiceMode===v?'selected':''}>${t}</option>`).join('')}</select></label><p class="muted">Для базовых слов используем голос устройства. Акцент зависит от установленных голосов.</p><form class="panel" data-form="add"><div><h2>Добавить слова</h2><p class="muted" style="font-size:.92rem">По одному слову или фразе в строке, можно по-английски или по-русски. Слова появятся сразу, перевод и транскрипция подставятся за пару секунд.</p></div>
 <textarea class="field" id="draft" name="draft" placeholder="cat&#10;dog&#10;rabbit" autocapitalize="none" autocorrect="off" spellcheck="false">${esc(S.draft)}</textarea>
 ${S.addNote ? `<p class="note ${S.addNote.bad?'bad':''}">${esc(S.addNote.text)}</p>` : ''}
 <div class="row"><button class="btn" type="submit">Добавить</button>
@@ -567,6 +632,8 @@ if (S.editId === w.id){
 h += `<form class="edit" data-form="edit" data-id="${w.id}">
 <input class="field" id="e-en" name="en" value="${esc(w.en)}" placeholder="Слово на английском" autocapitalize="none" autocomplete="off">
 <input class="field" id="e-ru" name="ru" value="${esc(w.ru)}" placeholder="Перевод" autocomplete="off">
+${senses(w.en).length>1?senses(w.en).map(x=>`<button type="button" class="btn ghost" data-act="sense" data-t="${esc(x.ru)}">${esc(x.ru)}</button>`).join(''):''}
+<button type="button" class="btn plain" data-act="suggest">Исправить перевод и озвучку</button>
 <input class="field" id="e-ipa" name="ipa" value="${esc(w.ipa)}" placeholder="Транскрипция" autocomplete="off">
 <input class="field" id="e-em" name="em" value="${esc(w.em||'')}" placeholder="Картинка: вставьте эмодзи, например 🐱" autocomplete="off">
 <div class="row"><button class="btn" type="submit">Сохранить</button>
@@ -578,7 +645,7 @@ const ruShown = w.pend ? (w.en ? 'ищу перевод…' : 'ищу англи
 const wait = w.pend || !w.ru;
 h += `<div class="word ${S.fresh.includes(w.id)?'fresh':''}">
 <button class="icon-btn" data-act="say" data-t="${esc(w.en)}" aria-label="Послушать ${esc(w.en)}" ${w.en?'':'disabled'}>${I.speak}</button>
-<div class="w"><div>${pic(w)}<span class="en">${esc(enShown)}</span><span class="ipa">${esc(w.ipa||'')}</span>${ruSay(w)}</div><div class="ru ${wait?'wait':''}">${esc(ruShown)}</div></div>
+<div class="w"><div>${pic(w)}<span class="en">${esc(enShown)}</span><span class="ipa">${esc(w.ipa||'')}</span>${ruSay(w)}</div><div class="ru ${wait?'wait':''}">${esc(ruShown)}</div>${example(w)}${senses(w.en).length>1 ? '<small>Выбрать значение ✎</small>':''}</div>
 <div class="row" style="gap:6px;flex-wrap:nowrap">${starRow(stars(p,w.id))}<button class="icon-btn sm quiet" data-act="editword" data-id="${w.id}" aria-label="Изменить">${I.edit}</button></div></div>`;
 }
 });
@@ -942,6 +1009,12 @@ const ph = en ? await directPhonetics(en) : { ipa:'', au:'' };
 return { src, en, ru, ipa:ph.ipa, au:ph.au };
 }
 async function lookup(list){
+  const unknown=list.filter(s=>!localEntry(s));
+  const remote=unknown.length ? await remoteLookup(unknown) : [];
+  const found=new Map(remote.filter(Boolean).map(x=>[x.src,x]));
+  return list.map(src=>localEntry(src)||found.get(src)||{src});
+}
+async function remoteLookup(list){
 try{
 const j = await api('lookup', { words:list }, 15000);
 if (j && Array.isArray(j.items)) return j.items;
@@ -965,7 +1038,7 @@ S.draft = ''; S.fresh = Object.values(ids);
 S.addNote = { text:`Добавлено: ${list.length} ${plural(list.length,'слово','слова','слов')}. Подставляю перевод…` };
 render();
 let items = [];
-try{ const r = await Promise.all([lookup(list), loadEmoji()]); items = r[0]; }catch(e){}
+try{ loadEmoji().catch(()=>{}); items = await lookup(list); }catch(e){}
 const bySrc = {}; items.forEach(it => { if (it && it.src) bySrc[it.src] = it; });
 let missing = 0;
 updateCatById(catId, b => {
@@ -1004,10 +1077,10 @@ if (kind === 'add'){ const t = String(fd.get('draft')||'').trim(); if (!t){ toas
 if (kind === 'manual'){ const en=String(fd.get('en')||'').trim(), ru=String(fd.get('ru')||'').trim(), ipa=String(fd.get('ipa')||'').trim();
 if (!en || !ru){ toast('Нужны слово и перевод'); return; }
 if ((cat(S.catId).words||[]).some(w=>norm(w.en)===norm(en))){ toast('Такое слово уже есть'); return; }
-const id = uid(); updateCat(b => { b.words = b.words||[]; b.words.push(EMOJI ? { id, en, ru, ipa, em:emojiFor(en) } : { id, en, ru, ipa }); }); S.fresh=[id]; f.reset(); render(); }
+const id = uid(); updateCat(b => { b.words = b.words||[]; b.words.push(EMOJI ? { id, en, ru, ipa, edited:true, em:emojiFor(en) } : { id, en, ru, ipa, edited:true }); }); S.fresh=[id]; f.reset(); render(); }
 if (kind === 'edit'){ const wid = f.dataset.id; const en=String(fd.get('en')||'').trim(), ru=String(fd.get('ru')||'').trim(), ipa=String(fd.get('ipa')||'').trim(), em=String(fd.get('em')||'').trim();
 if (!en){ toast('Слово не может быть пустым'); return; }
-updateCat(b => { const w = b.words.find(x=>x.id===wid); if (w){ const enChanged = w.en !== en; if (enChanged) w.au=''; w.em = (enChanged && em === (w.em||'')) ? (EMOJI ? emojiFor(en) : undefined) : em; w.en=en; w.ru=ru; w.ipa=ipa; delete w.pend; } }); S.editId=null; S.confirm=null; render(); }
+updateCat(b => { const w = b.words.find(x=>x.id===wid); if (w){ const enChanged = w.en !== en; w.edited=true; if (enChanged || f.dataset.refresh || senses(en).length) w.au=''; w.em = (enChanged && em === (w.em||'')) ? (EMOJI ? emojiFor(en) : undefined) : em; w.en=en; w.ru=ru; w.ipa=ipa; delete w.pend; } }); S.editId=null; S.confirm=null; render(); }
 if (kind === 'rename'){ const name = String(fd.get('name')||'').trim(); if (!name) return; updateCat(b=>{ b.name=name; }); document.activeElement && document.activeElement.blur(); toast('Название сохранено'); render(); }
 if (kind === 'spell'){ const q = S.quiz; if (q.state) return; const w = quizWord(q, q.items[q.i].wid);
 const typed = norm(q.typed); if (!typed){ toast('Напиши слово'); return; }
@@ -1015,11 +1088,18 @@ const syn = allUsable().some(x => x.id !== w.id && norm(x.ru) === norm(w.ru) && 
 answer(typed === norm(w.en) || syn, q.hint ? 10 : 15); }
 if (kind === 'manual' || kind === 'edit') setTimeout(() => backfill(), 0);
 });
+$app.addEventListener('change',e=>{
+  if(e.target.id!=='voiceMode') return;
+  stopSound(); voiceMode=e.target.value;
+  try{localStorage.setItem('wordVoice',voiceMode);}catch{}
+});
 $app.addEventListener('click', e => {
 const b = e.target.closest('[data-act]'); if (!b || b.disabled) return;
 const a = b.dataset.act;
 if (a !== 'delword' && a !== 'delcat' && a !== 'resetprog') S.confirm = null;
 switch (a){
+case 'suggest': suggest(b); return;
+case 'sense': b.form.elements.ru.value=b.dataset.t; return;
 case 'say': if (b.dataset.t) speak(b.dataset.t); return;
 case 'sayslow': if (b.dataset.t) speak(b.dataset.t, true); return;
 case 'home': S.view='home'; S.catId=null; render(); window.scrollTo(0,0); return;
@@ -1089,7 +1169,7 @@ refresh();
 }
 function init(){
 loadQueue();
-if (loadLocal()) ready = true;
+if (loadLocal()){ repairBasics(); ready = true; }
 render();
 pull().then(backfill);
 if ('serviceWorker' in navigator){
